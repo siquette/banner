@@ -1047,6 +1047,8 @@ def table_to_excel_bytes(
 
     `notes`: linhas de texto abaixo da tabela (ex.: o filtro de base
     aplicado), como em `banner_table_to_excel_bytes`.
+
+    Célula de texto (str) vai como texto; o resto, como número.
     """
     import io
 
@@ -1070,7 +1072,12 @@ def table_to_excel_bytes(
         ws.cell(row=i + 2, column=1, value=str(idx)).font = bold
         for j, col_name in enumerate(df.columns):
             val = row[col_name]
-            if pd.notna(val):
+            if pd.isna(val):
+                continue
+            if isinstance(val, str):
+                # coluna de texto (ex.: "Cidade do mínimo" no boxplot): vai como texto
+                ws.cell(row=i + 2, column=j + 2, value=val)
+            else:
                 cell = ws.cell(row=i + 2, column=j + 2, value=float(val))
                 cell.number_format = column_formats.get(col_name, default_format)
 

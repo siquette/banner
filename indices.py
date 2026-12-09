@@ -4,7 +4,8 @@ tracking (IACOM, IMC, IM...) por variável de segmento (tipicamente ANO).
 
 PAPEL NO PROJETO
 -----------------
-Alimenta a aba "Índices" de app.py (visão geral, individual e quadrante).
+Alimenta a aba "Índices" de app.py (visão geral, individual, duas
+variáveis, quadrante e por cidade).
 Não reaproveita `crosstab_engine.build_banner` de propósito: índice não
 tem categoria pra cruzar, tem um número (a média do companion `_media`,
 ver `metadata.py`). É groupby + média ponderada, mais simples que o motor
@@ -22,10 +23,13 @@ TRÊS CÁLCULOS, TRÊS PROPÓSITOS
   dois índices, pessoa por pessoa (não é causa, é "importância derivada",
   aproximação padrão de mercado quando não se pergunta importância
   diretamente).
+- `compute_index_box`: média de cada índice em cada cidade e o resumo da
+  caixa (quartis, bigodes de Tukey) -- visão "Por cidade (boxplot)".
 """
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 from crosstab_engine import get_column_series
@@ -271,13 +275,52 @@ def _weighted_corr(x: pd.Series, y: pd.Series, w: pd.Series) -> float:
     return cov / (varx * vary) ** 0.5
 
 
+# Índices que são PARTE de outro índice. Usar o índice inteiro como
+# referência da "importância" mede a parte contra o todo que ela ajuda a
+# formar: a correlação sai alta por construção (~0,9), não porque o tema
+# pesa mais pro cliente. No banco 2026, a média de IMC, IMRU e IMRS tem
+# correlação 0,97 com o IM, pessoa por pessoa -- forte indício de que o IM
+# é feito deles (falta a confirmação da Van/Alessandra, 04/12/2026).
+COMPONENTES_DO_INDICE: dict[str, tuple[str, ...]] = {
+    "IM": ("IMC", "IMRU", "IMRS"),
+}
+
+# Referência padrão da importância: a P46 (avaliação geral da
+# concessionária) é uma pergunta à parte, não uma soma dos outros índices.
+REFERENCIA_PADRAO = "IAG"
+
+# 1,96 = 95% de confiança, o padrão de pesquisa de mercado.
+_Z_95 = 1.96
+
+
+def _media_e_erro(values: pd.Series, weights: pd.Series) -> tuple[float, float]:
+    """
+    Média ponderada e o erro-padrão dela, com o "n efetivo" de Kish
+    (Σw)²/Σw². O peso desigual faz a amostra valer menos que o n bruto --
+    no banco 2026, ~10 mil entrevistas de um ano valem ~6 a 8 mil.
+
+    É uma margem APROXIMADA e otimista: não leva em conta que a amostra é
+    sorteada por cidade (pessoas da mesma cidade se parecem), o que
+    alargaria o erro. Serve pra separar "mudou de verdade" de "mexeu na
+    segunda casa decimal", não pra teste formal.
+    """
+    mask = values.notna() & weights.notna()
+    x, w = values[mask], weights[mask]
+    if len(x) < 2 or w.sum() <= 0:
+        return float("nan"), float("nan")
+    media = float((w * x).sum() / w.sum())
+    var = float((w * (x - media) ** 2).sum() / w.sum())
+    n_eff = float(w.sum() ** 2 / (w ** 2).sum())
+    return media, (var / n_eff) ** 0.5
+
+
 def compute_quadrant_data(
     data: pd.DataFrame,
     meta: dict[str, VariableMeta],
     media_map: dict[str, str],
     weights: pd.Series,
     wave_key: str = "ANO",
-    reference_indicator: str = "IM",
+    reference_indicator: str = REFERENCIA_PADRAO,
 ) -> pd.DataFrame:
     """
     Uma linha por índice, com tudo que os dois tipos de quadrante
@@ -298,6 +341,15 @@ def compute_quadrant_data(
     índices tende a ser mais estável no tempo do que o nível de cada um
     sozinho).
 
+    "TENDÊNCIA_EP" é o erro-padrão da diferença entre as duas ondas
+    (√(ep_atual² + ep_anterior²), ver `_media_e_erro`), e
+    "TENDENCIA_CLARA" diz se a diferença passa de 1,96 erro-padrão -- se
+    não passa, a mudança pode ser só sorteio da amostra.
+
+    "PARTE_DA_REFERENCIA" marca o índice que é componente do índice de
+    referência (`COMPONENTES_DO_INDICE`): a importância dele é inflada por
+    construção.
+
     Índices sem dado suficiente (nível ou importância NaN) continuam na
     tabela devolvida -- é responsabilidade de quem desenha o gráfico
     (`app.py`) decidir se filtra antes de plotar.
@@ -310,11 +362,14 @@ def compute_quadrant_data(
         wave_series = get_column_series(data, meta[wave_key].name)
         waves_sorted = sorted(wave_series.dropna().unique().tolist(), key=_sort_key)
 
+    componentes = set(COMPONENTES_DO_INDICE.get(reference_indicator, ()))
+
     rows = []
     for ind, media_col in media_map.items():
         values = _media_values(data, media_col)
 
         level, trend, n, coverage_pct = float("nan"), float("nan"), 0, 0.0
+        trend_ep = float("nan")
         if len(waves_sorted) >= 1:
             trend_df = compute_index_trend(data, meta, media_col, wave_key, weights).reindex(waves_sorted)
             level = trend_df["media"].iloc[-1]
@@ -322,6 +377,9 @@ def compute_quadrant_data(
             coverage_pct = float(trend_df["cobertura_pct"].iloc[-1])
             if len(waves_sorted) >= 2 and pd.notna(trend_df["media"].iloc[-2]):
                 trend = level - trend_df["media"].iloc[-2]
+                _, ep_atual = _media_e_erro(values[wave_series == waves_sorted[-1]], weights[wave_series == waves_sorted[-1]])
+                _, ep_antes = _media_e_erro(values[wave_series == waves_sorted[-2]], weights[wave_series == waves_sorted[-2]])
+                trend_ep = (ep_atual ** 2 + ep_antes ** 2) ** 0.5
         else:
             mask_cov = values.notna()
             n = int(mask_cov.sum())
@@ -335,7 +393,81 @@ def compute_quadrant_data(
 
         rows.append({
             "indice": ind, "nivel": level, "tendencia": trend,
-            "importancia": importance, "cobertura_pct": coverage_pct, "n": n,
+            "tendencia_ep": trend_ep,
+            "tendencia_clara": bool(pd.notna(trend) and pd.notna(trend_ep) and abs(trend) > _Z_95 * trend_ep),
+            "importancia": importance, "parte_da_referencia": ind in componentes,
+            "cobertura_pct": coverage_pct, "n": n,
         })
 
     return pd.DataFrame(rows).set_index("indice")
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  BOXPLOT POR UNIDADE (cidade)
+# ══════════════════════════════════════════════════════════════════════
+
+def _quartil(ordenados: np.ndarray, p: float) -> float:
+    """Quartil "linear" (padrão do numpy/pandas): posição (n−1)·p, interpolando os vizinhos."""
+    return float(np.quantile(ordenados, p, method="linear"))
+
+
+def compute_index_box(
+    data: pd.DataFrame,
+    meta: dict[str, VariableMeta],
+    media_map: dict[str, str],
+    weights: pd.Series,
+    unidade: str = "CIDADES",
+    base_pequena: int = 30,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Visão "Por cidade (boxplot)" da aba Índices: a média de cada índice em
+    cada cidade (`unidade`) e o resumo da distribuição das cidades.
+
+    Devolve dois DataFrames:
+    - `pontos` (longo): indice, unidade, media, n, na_caixa. A média é a de
+      `compute_index_trend` (mesmo peso e mesma regra do IACOM do resto do
+      app; conferido contra o HTML de 04/12: diferença máxima 0,00005).
+    - `resumo` (um por índice): unidades na caixa, fora da caixa (base
+      pequena), mínimo/Q1/mediana/Q3/máximo e bigodes, mais o nome da
+      unidade no mínimo e no máximo.
+
+    Cada cidade conta IGUAL na caixa, tenha 50 ou 1.200 entrevistas: a
+    pergunta é "como as cidades se distribuem", não "como as pessoas".
+
+    Cidade com menos de `base_pequena` entrevistas num índice fica FORA da
+    caixa (`na_caixa=False`, vira ponto vazado no gráfico): a média de 1 ou
+    5 entrevistas não representa a cidade e mexeria nos quartis. Decisão do
+    Ro, 09/12/2026 -- no PLENA 2026, o IAA tinha 34 das 65 cidades nessa
+    situação.
+
+    Bigodes de Tukey: vão até a cidade mais extrema que ainda está a no
+    máximo 1,5 × (Q3 − Q1) da caixa; quem passa disso fica como ponto solto.
+    """
+    linhas = []
+    for ind, col in media_map.items():
+        t = compute_index_trend(data, meta, col, unidade, weights)
+        t = t[t["n"] > 0]
+        for nome, row in t.iterrows():
+            linhas.append({"indice": ind, "unidade": str(nome), "media": float(row["media"]), "n": int(row["n"])})
+    pontos = pd.DataFrame(linhas, columns=["indice", "unidade", "media", "n"])
+    pontos["na_caixa"] = pontos["n"] >= base_pequena
+
+    resumo = []
+    for ind in media_map:
+        p = pontos[(pontos["indice"] == ind) & pontos["na_caixa"]].sort_values("media")
+        fora = int(((pontos["indice"] == ind) & ~pontos["na_caixa"]).sum())
+        if p.empty:
+            resumo.append({"indice": ind, "unidades": 0, "fora_da_caixa": fora})
+            continue
+        v = p["media"].to_numpy()
+        q1, med, q3 = _quartil(v, 0.25), _quartil(v, 0.5), _quartil(v, 0.75)
+        iqr = q3 - q1
+        dentro = v[(v >= q1 - 1.5 * iqr) & (v <= q3 + 1.5 * iqr)]
+        resumo.append({
+            "indice": ind, "unidades": len(v), "fora_da_caixa": fora,
+            "minimo": v[0], "minimo_unidade": p["unidade"].iloc[0],
+            "q1": q1, "mediana": med, "q3": q3,
+            "maximo": v[-1], "maximo_unidade": p["unidade"].iloc[-1],
+            "bigode_baixo": float(dentro.min()), "bigode_alto": float(dentro.max()),
+        })
+    return pontos, pd.DataFrame(resumo).set_index("indice")

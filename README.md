@@ -239,6 +239,36 @@ colunas são a variável de "Segmentar por"; as linhas, a que você escolher
   Pra comparar ano contra ano sem esse efeito, use antes o filtro SQL das
   cidades presentes em todos os anos (exemplo pronto na aba 🔎 Banco).
 
+## Índices: por cidade (boxplot)
+
+A visão **Por cidade (boxplot)** da aba **📈 Índices** mostra, num ano,
+como as cidades se distribuem em cada índice. Veio do HTML
+`boxplot_indices_plena_2026.html` (04/12), mas segue os filtros do app.
+
+- **Cada ponto é uma cidade**: a média do índice entre os entrevistados
+  dela (mesma conta do resto da aba: peso da barra lateral e a regra do
+  IACOM). Conferido contra o HTML: mesmas médias e mesmos quartis.
+- **A caixa** vai do Q1 ao Q3 (a metade das cidades no meio), com a
+  mediana. Cada cidade conta igual, tenha 50 ou 1.200 entrevistas.
+  Bigodes de Tukey (até 1,5 × a altura da caixa); ponto além é cidade fora
+  do padrão.
+- **Base pequena**: cidade com menos entrevistas que o limiar da barra
+  lateral num índice fica **fora da caixa** e aparece como ponto vazado
+  (no HTML ela entrava na caixa). No PLENA 2026, o IAA tem 34 das 65
+  cidades nessa situação.
+- **Ano**: escolhido na própria tela (começa no último). Sem isso a mesma
+  cidade em dois anos seriam dois pontos na mesma caixa. Operação, UF etc.
+  vêm da barra lateral e do SQL.
+- **Destaques**: até 3, entre diretoria, concessionária e cidade; as
+  outras cidades ficam cinza e as caixas não mudam. Se uma cidade está em
+  duas escolhas, vale a mais detalhada (cidade > concessionária >
+  diretoria). A cor fica com a escolha enquanto ela estiver marcada.
+- **Tabelas**: resumo de cada caixa (com a cidade do mínimo e do máximo)
+  e, aberta sob demanda, cidade × índice com n pequeno em amarelo.
+  Exporta as duas em Excel e uma tabela longa com n em CSV.
+- Conta em `indices.compute_index_box`, testada em
+  `tests/test_indices_quadrante.py`.
+
 ## Banco: filtro SQL e visão da base
 
 Aba **🔎 Banco: filtro e visão** (a última). É o lugar pra filtro complexo
@@ -369,7 +399,7 @@ app.py                  interface Streamlit (só orquestra, não calcula)
 |---|---|
 | `metadata.py` | Lê o cabeçalho duplo do Excel e classifica cada coluna: resposta única (SR), múltipla resposta (MR), indicador pré-categorizado, ou companion numérico (`_media`). Todo o resto do projeto depende do dicionário `dict[str, VariableMeta]` que esse módulo produz. |
 | `crosstab_engine.py` | Motor de cruzamento ponderado. Normaliza qualquer variável (SR ou MR) pro mesmo formato longo (`resp_id \| category \| weight`) antes de cruzar -- é isso que elimina a necessidade de pivotar múltipla resposta manualmente. Calcula NA, %LINHA, %COLUNA, e os avisos de cobertura. |
-| `indices.py` | Média ponderada, tendência entre ondas e correlação ponderada entre índices (pro quadrante). Separado do motor de cruzamento porque índice não tem categoria pra cruzar, tem um número. |
+| `indices.py` | Média ponderada, tendência entre ondas e correlação ponderada entre índices (pro quadrante) e o resumo por cidade (boxplot). Separado do motor de cruzamento porque índice não tem categoria pra cruzar, tem um número. |
 | `sql_filter.py` | Filtro SQL da aba 🔎 Banco: confere a condição, roda no DuckDB com as travas de segurança e devolve quais entrevistas passaram; traduz o erro pro português. Não conhece o Streamlit. |
 | `stats_engine.py` | Estatística descritiva ponderada das numéricas (média, erro padrão, IC, quantis, moda...) e os números dos gráficos (distribuição, histograma, box plot). Não conhece o Streamlit; testado em `tests/`. |
 | `diagnostico.py` | Funções do diagnóstico (preenchimento por ano, texto × média, colunas idênticas/complementares, duplicadas na chave, onde está). **Não é chamado pelo app** (ver Diagnóstico do banco). Recebe DataFrame, devolve DataFrame; não conhece o Streamlit; testado em `tests/test_diagnostico.py`. |
@@ -455,6 +485,15 @@ Padrões que não são óbvios e custaram investigação contra o banco real
   ponderada, pessoa por pessoa, contra um índice de referência
   escolhível. Não é causa -- é "importância derivada", aproximação padrão
   de mercado quando não se pergunta importância diretamente.
+  A referência padrão é o **IAG** (P46, avaliação geral), uma pergunta à
+  parte. Com o **IM** como referência, IMC, IMRU e IMRS (partes do IM)
+  saem com importância ~0,9 por construção: o app avisa e desenha esses
+  três como losango (`COMPONENTES_DO_INDICE` em `indices.py`).
+- **Tendência de índice** (quadrante) = média do último ano menos a do
+  ano anterior da base filtrada, sempre pelo ANO (qualquer que seja o
+  "Segmentar por"). Bolha vazada = diferença menor que a margem de erro
+  de 95% (erro-padrão com n efetivo de Kish). A margem é aproximada e
+  otimista: não considera que a amostra é sorteada por cidade.
 
 ## Limitações conhecidas
 
@@ -467,6 +506,12 @@ Padrões que não são óbvios e custaram investigação contra o banco real
   vazio pra esse eixo (degrada graciosamente, não quebra).
 - Correlação de importância é par a par, não regressão múltipla -- não
   controla a influência de outros índices ao calcular um par específico.
+- A tendência do quadrante não separa mudança real de troca de cidades
+  entre os anos (2025 tem 109 cidades, 2026 tem 71). Pra comparar igual
+  com igual, filtre as mesmas cidades na barra lateral.
+- No IACOM, quem está sem resposta entra como 3 (neutro). Em 2025 só 24%
+  têm IACOM respondido, então o IACOM de 2025 (e a tendência 2025→2026)
+  é dominado por essa regra -- pendente de decisão (09/12/2026).
 
 ## Backlog (fases futuras)
 

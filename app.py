@@ -67,6 +67,9 @@ from crosstab_engine import (
     variables_with_data,
 )
 from indices import (
+    COMPONENTES_DO_INDICE,
+    REFERENCIA_PADRAO,
+    compute_index_box,
     compute_index_cross,
     compute_index_trend,
     compute_quadrant_data,
@@ -1412,36 +1415,60 @@ def _render_indices_individual(filtered_data, meta, options, indicator_names, me
         )
 
 
+_Z_95_TELA = 1.96  # margem de erro de 95%, igual à de `indices.compute_quadrant_data`
+
+
 def _render_indices_quadrant(filtered_data, meta, indicator_names, media_map, segment_key, weights) -> None:
     """
     Bolha por índice, dois eixos possíveis (escolhidos na tela):
-    Tendência x Nível atual (reaproveita `compute_index_trend`, sem
-    cálculo novo) ou Importância x Desempenho (correlação ponderada
-    contra um índice de referência escolhível, padrão IM). Tamanho da
-    bolha = cobertura -- ver `indices.compute_quadrant_data` pro cálculo
-    completo e o porquê de cada convenção.
+    Tendência x Nível atual ou Importância x Desempenho (correlação
+    ponderada contra um índice de referência, padrão IAG). Tamanho da
+    bolha = entrevistas na onda mais recente. Contas e convenções em
+    `indices.compute_quadrant_data`.
+
+    Revisão de 09/12/2026 (auditoria da conta, ver README):
+    - a tendência usa SEMPRE o ANO como tempo, qualquer que seja o
+      "Segmentar por" -- antes, com CIDADES, virava "última cidade em
+      ordem alfabética menos a penúltima";
+    - tendência dentro da margem de erro aparece como bolha vazada;
+    - referência padrão IAG (P46), não IM: IMC/IMRU/IMRS são parte do IM
+      e saíam com importância ~0,9 por construção. Se o IM for escolhido,
+      essas partes aparecem como losango e com aviso.
     """
     axis_mode = st.radio(
         "Eixos do quadrante",
         ["Tendência x Nível atual", "Importância x Desempenho"],
         horizontal=True,
     )
-    reference_indicator = "IM"
+    reference_indicator = REFERENCIA_PADRAO if REFERENCIA_PADRAO in indicator_names else indicator_names[0]
     if axis_mode == "Importância x Desempenho":
         reference_indicator = st.selectbox(
             "Índice de referência (o que os outros tentam explicar)",
             options=indicator_names,
-            index=indicator_names.index("IM") if "IM" in indicator_names else 0,
+            index=indicator_names.index(reference_indicator),
             format_func=lambda k: meta[k].label,
-            help="Importância = correlação ponderada entre cada índice e esse de referência, pessoa por pessoa. Não é causa, é aproximação padrão de mercado.",
+            help="Importância = correlação ponderada entre cada índice e esse de referência, pessoa por pessoa. "
+                 "Não é causa, é aproximação padrão de mercado. O padrão é o IAG (P46, avaliação geral): "
+                 "uma pergunta à parte, e não uma soma de outros índices.",
         )
+        partes = COMPONENTES_DO_INDICE.get(reference_indicator)
+        if partes:
+            st.warning(
+                f"{', '.join(partes)} são parte do {reference_indicator}. A importância deles sai alta por "
+                "construção (a parte anda junto com o todo que ela forma), não porque pesam mais pro cliente. "
+                "Eles aparecem como losango. Pra comparar importância de verdade, use o IAG."
+            )
 
-    quad = compute_quadrant_data(filtered_data, meta, media_map, weights, wave_key=segment_key, reference_indicator=reference_indicator)
+    # Tempo é sempre o ANO, independente do "Segmentar por" da aba.
+    wave_key = "ANO" if "ANO" in meta else segment_key
+    quad = compute_quadrant_data(filtered_data, meta, media_map, weights, wave_key=wave_key, reference_indicator=reference_indicator)
+    anos = sorted(get_column_series(filtered_data, meta[wave_key].name).dropna().astype(str).unique()) if wave_key in meta else []
 
     if axis_mode == "Tendência x Nível atual":
         plot_df = quad.dropna(subset=["nivel", "tendencia"])
         x_col, y_col = "nivel", "tendencia"
-        x_title, y_title = "Nível atual (média)", f"Tendência (variação desde a onda anterior de {segment_key})"
+        periodo = f"{anos[-2]} → {anos[-1]}" if len(anos) >= 2 else ""
+        x_title, y_title = f"Nível atual (média em {anos[-1] if anos else '—'})", f"Tendência ({periodo})"
         y_zero = 0.0
     else:
         plot_df = quad.dropna(subset=["nivel", "importancia"])
@@ -1451,36 +1478,70 @@ def _render_indices_quadrant(filtered_data, meta, indicator_names, media_map, se
 
     if plot_df.empty:
         st.info(
-            f"Não deu pra calcular nenhum ponto -- confere se '{segment_key}' tem pelo menos duas ondas "
-            "na base filtrada (pra tendência) ou se o índice de referência tem dado suficiente "
-            "(pra importância)."
+            "Não deu pra calcular nenhum ponto. A tendência precisa de pelo menos dois anos na base filtrada; "
+            "a importância precisa que o índice de referência tenha dado suficiente."
         )
         return
 
     x_mid = plot_df[x_col].median()
-    sizes = plot_df["n"].clip(lower=1)
+    tamanho_max = plot_df["n"].clip(lower=1).max()
+
+    # Grupos de bolha: cada um vira um traço, com nome na legenda (a forma
+    # carrega o significado, não só a cor).
+    if axis_mode == "Tendência x Nível atual":
+        grupos = [
+            ("Mudança além da margem de erro", plot_df["tendencia_clara"], "circle"),
+            ("Dentro da margem de erro (pode ser só sorteio)", ~plot_df["tendencia_clara"], "circle-open"),
+        ]
+    else:
+        grupos = [
+            ("Índice", ~plot_df["parte_da_referencia"], "circle"),
+            (f"Parte do {reference_indicator} (importância inflada)", plot_df["parte_da_referencia"], "diamond"),
+        ]
+
     fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=plot_df[x_col], y=plot_df[y_col], mode="markers+text",
-        text=plot_df.index, textposition="top center",
-        marker=dict(size=sizes, sizemode="area", sizeref=2. * sizes.max() / (40. ** 2), sizemin=6),
-        customdata=plot_df[["cobertura_pct", "n"]].values,
-        hovertemplate=(
-            "%{text}<br>" + f"{x_title}: %{{x:.2f}}<br>{y_title}: %{{y:.2f}}<br>"
-            "Cobertura: %{customdata[0]:.0f}% (n=%{customdata[1]})<extra></extra>"
-        ),
-    ))
+    for nome, mascara, simbolo in grupos:
+        g = plot_df[mascara.astype(bool)]
+        if g.empty:
+            continue
+        sizes = g["n"].clip(lower=1)
+        margem = (_Z_95_TELA * g["tendencia_ep"]).fillna(float("nan"))
+        fig.add_trace(go.Scatter(
+            x=g[x_col], y=g[y_col], mode="markers+text", name=nome,
+            text=g.index, textposition="top center",
+            marker=dict(size=sizes, sizemode="area", sizeref=2. * tamanho_max / (40. ** 2), sizemin=6,
+                        symbol=simbolo, line=dict(width=2)),
+            customdata=np.column_stack([g["cobertura_pct"], g["n"], margem]),
+            hovertemplate=(
+                "%{text}<br>" + f"{x_title}: %{{x:.2f}}<br>{y_title}: %{{y:.2f}}"
+                + ("<br>Margem de erro: ±%{customdata[2]:.2f}" if axis_mode == "Tendência x Nível atual" else "")
+                + "<br>Cobertura: %{customdata[0]:.0f}% (n=%{customdata[1]})<extra></extra>"
+            ),
+        ))
     fig.add_vline(x=x_mid, line_dash="dash", line_color="gray")
     fig.add_hline(y=y_zero, line_dash="dash", line_color="gray")
     fig.update_layout(
         title="Quadrante de índices" + (f" (referência: {reference_indicator})" if axis_mode == "Importância x Desempenho" else ""),
         xaxis_title=x_title, yaxis_title=y_title,
+        legend=dict(orientation="h", yanchor="bottom", y=-0.3, x=0),
     )
     st.plotly_chart(fig, width='stretch')
+    if axis_mode == "Tendência x Nível atual":
+        st.caption(
+            "A tendência compara sempre os dois últimos anos da base filtrada, mesmo que o \"Segmentar por\" seja outro. "
+            "Bolha vazada = a diferença é menor que a margem de erro (95%): pode ser só sorteio da amostra. "
+            "A margem é aproximada e otimista (não considera que a amostra é sorteada por cidade). "
+            "Se as cidades pesquisadas mudaram de um ano pro outro, parte da tendência pode vir dessa troca: "
+            "pra comparar igual com igual, filtre as mesmas cidades na barra lateral."
+        )
+    else:
+        st.caption(
+            "A importância usa todos os anos da base filtrada; o desempenho, só o último ano. "
+            "Correlação par a par: não separa o efeito de um índice do efeito dos outros."
+        )
     st.caption(
-        "Tamanho da bolha = quantas pessoas responderam esse índice (cobertura) -- "
-        "bolha pequena, leia a posição com mais cautela. Linhas tracejadas dividem "
-        "os quadrantes pela mediana (nível/importância) ou por zero (tendência)."
+        "Tamanho da bolha = entrevistas no último ano. Linhas tracejadas: mediana dos índices no eixo x; "
+        "no eixo y, zero (tendência) ou mediana (importância) -- a posição é relativa aos outros índices, não uma nota absoluta."
     )
     if len(plot_df) < len(quad):
         faltando = [i for i in quad.index if i not in plot_df.index]
@@ -1652,6 +1713,213 @@ def _render_indices_cross_chart(medias: pd.DataFrame, ns: pd.DataFrame, small_n_
     st.caption(texto)
 
 
+# Visão "Por cidade (boxplot)" -- pedido do Ro (09/12/2026): levar pro app
+# o boxplot do HTML de 04/12 (PLENA 2026), seguindo os filtros do app.
+_BOX_UNIDADE = "CIDADES"
+_BOX_NIVEIS = [("CIDADES", "Cidade"), ("CONCESSIONARIA", "Concessionária"), ("DIRETORIA", "Diretoria")]  # mais detalhado primeiro
+_BOX_MAX_DESTAQUES = 3
+_BOX_CORES = ["#257de0", "#f47230", "#00b894"]   # azul, laranja, verde-água: distinguíveis com daltonismo
+_BOX_CINZA = "#b4b4b4"
+_BOX_SLOTS = "_indices_box_slots"   # destaque -> cor, guardado entre execuções
+
+
+def _box_atributos(base: pd.DataFrame) -> pd.DataFrame:
+    """Diretoria e concessionária de cada cidade na base (o valor mais comum, que no banco é o único)."""
+    cols = [c for c, _ in _BOX_NIVEIS if c in base.columns]
+    df = base[cols].astype("string").dropna(subset=[_BOX_UNIDADE])
+    return df.groupby(_BOX_UNIDADE).agg(lambda s: s.mode().iloc[0] if not s.mode().empty else pd.NA)
+
+
+def _box_slots(escolhidos: list[str]) -> dict[str, int]:
+    """
+    Cor de cada destaque, fixa enquanto ele estiver marcado: tirar o azul
+    não faz o laranja virar azul (senão quem leu "MT1 é laranja" se engana).
+    """
+    antes = {k: v for k, v in st.session_state.get(_BOX_SLOTS, {}).items() if k in escolhidos}
+    for k in escolhidos:
+        if k not in antes:
+            antes[k] = next(i for i in range(_BOX_MAX_DESTAQUES) if i not in antes.values())
+    st.session_state[_BOX_SLOTS] = antes
+    return antes
+
+
+def _render_indices_boxplot(filtered_data, meta, indicator_names, media_map, weights, small_n_threshold, notes=None) -> None:
+    """
+    Cada ponto é uma cidade (a média do índice entre os entrevistados
+    dela); a caixa resume as cidades de um ano. Conta em
+    `indices.compute_index_box`. Base = filtros da barra lateral + SQL,
+    mais o Ano escolhido aqui (sem isso, a mesma cidade em anos diferentes
+    viraria dois pontos na mesma caixa).
+    """
+    if _BOX_UNIDADE not in filtered_data.columns:
+        st.info("Esse banco não tem a coluna CIDADES.")
+        return
+    base = filtered_data
+    ano_txt = ""
+    if "ANO" in filtered_data.columns:
+        anos = sort_categories([str(a) for a in get_column_series(filtered_data, "ANO").dropna().unique()])
+        if not anos:
+            st.info("Nenhuma entrevista com ANO nessa base.")
+            return
+        ano = st.selectbox("Ano", options=anos, index=len(anos) - 1, key="indices_box_ano",
+                           help="Uma caixa por ano: a mesma cidade em dois anos seriam dois pontos misturados.")
+        base = filtered_data[get_column_series(filtered_data, "ANO").astype(str) == ano]
+        weights = weights.loc[base.index]
+        ano_txt = f" em {ano}"
+
+    media_map = {k: v for k, v in media_map.items()
+                 if pd.to_numeric(get_column_series(base, v), errors="coerce").notna().any()}
+    if not media_map:
+        st.info("Nenhum índice tem valor nesse ano.")
+        return
+    pontos, resumo = compute_index_box(base, meta, media_map, weights, _BOX_UNIDADE, small_n_threshold)
+    atrib = _box_atributos(base)
+    cidades = sorted(atrib.index, key=lambda c: c.casefold())
+    if not cidades:
+        st.info("Nenhuma cidade nessa base.")
+        return
+    id_cidade = {c: i for i, c in enumerate(cidades)}
+
+    # ── destaques ──
+    opcoes = []
+    for col, rotulo in reversed(_BOX_NIVEIS):   # diretoria, concessionária, cidade (do mais geral pro mais detalhado)
+        if col in atrib.columns or col == _BOX_UNIDADE:
+            valores = cidades if col == _BOX_UNIDADE else sorted(atrib[col].dropna().unique(), key=str.casefold)
+            opcoes += [f"{rotulo}: {v}" for v in valores]
+    escolhidos = st.multiselect(
+        f"Destacar (até {_BOX_MAX_DESTAQUES})", options=opcoes, key="indices_box_destaques",
+        max_selections=_BOX_MAX_DESTAQUES, placeholder="Diretoria, concessionária ou cidade",
+        help="Cada escolha ganha uma cor; as outras cidades ficam cinza. As caixas não mudam: continuam com todas as "
+             "cidades. Se uma cidade está em duas escolhas (diretoria PARÁ e a cidade Belém), vale a mais detalhada.",
+    )
+    slots = _box_slots(escolhidos)
+    rotulo_col = {rotulo: col for col, rotulo in _BOX_NIVEIS}
+
+    def destaque_da(cidade: str) -> str | None:
+        for col, rotulo in _BOX_NIVEIS:   # cidade > concessionária > diretoria
+            valor = cidade if col == _BOX_UNIDADE else (atrib.at[cidade, col] if col in atrib.columns else None)
+            chave = f"{rotulo}: {valor}"
+            if chave in slots:
+                return chave
+        return None
+
+    grupo = {c: destaque_da(c) for c in cidades}
+    pontos = pontos.assign(grupo=pontos["unidade"].map(grupo))
+
+    # ── gráfico ──
+    ordem = [i for i in media_map if i in resumo.index]
+    posicao = {ind: k for k, ind in enumerate(ordem)}
+    desloc = {c: ((i * 0.6180339887) % 1 - 0.5) * 0.34 for c, i in id_cidade.items()}   # sequência áurea: cada cidade sempre no mesmo lugar
+    fig = go.Figure()
+    for ind in ordem:
+        r = resumo.loc[ind]
+        if r["unidades"] > 0:
+            fig.add_trace(go.Box(
+                x=[posicao[ind]], q1=[r["q1"]], median=[r["mediana"]], q3=[r["q3"]],
+                lowerfence=[r["bigode_baixo"]], upperfence=[r["bigode_alto"]],
+                boxpoints=False, width=0.5, whiskerwidth=0.4, name=ind, showlegend=False, hoverinfo="skip",
+                fillcolor="rgba(128,128,128,0.08)", line=dict(color="#888888", width=1.5),
+            ))
+
+    def traco(df: pd.DataFrame, cor: str, nome: str, legenda: bool) -> None:
+        if df.empty:
+            return
+        # Ponto cheio primeiro: a legenda do Plotly desenha o símbolo do 1º ponto.
+        df = df.sort_values("na_caixa", ascending=False, kind="stable")
+        x = df["indice"].map(posicao) + df["unidade"].map(desloc)
+        extra = np.where(df["na_caixa"], "", f"<br>⚠ menos de {small_n_threshold} entrevistas: fora da caixa")
+        fig.add_trace(go.Scatter(
+            x=x, y=df["media"], mode="markers", name=nome, showlegend=legenda,
+            marker=dict(size=9, color=cor, symbol=np.where(df["na_caixa"], "circle", "circle-open"),
+                        line=dict(width=np.where(df["na_caixa"], 1, 2), color=np.where(df["na_caixa"], "white", cor))),
+            customdata=np.column_stack([
+                df["unidade"], df["indice"],
+                df["unidade"].map(lambda c: " · ".join(str(atrib.at[c, col]) for col in ("DIRETORIA", "CONCESSIONARIA") if col in atrib.columns)),
+                df["n"], extra,
+            ]),
+            hovertemplate="<b>%{y:.2f}</b>  %{customdata[0]}<br>%{customdata[1]}<br>%{customdata[2]}<br>"
+                          "n = %{customdata[3]} entrevistas%{customdata[4]}<extra></extra>",
+        ))
+
+    if not slots:
+        traco(pontos, _BOX_CORES[0], "Todas as cidades", False)
+    else:
+        traco(pontos[pontos["grupo"].isna()], _BOX_CINZA, "Outras cidades", True)
+        for chave, slot in sorted(slots.items(), key=lambda kv: kv[1]):
+            sub = pontos[pontos["grupo"] == chave]
+            n_cid = sub["unidade"].nunique()
+            traco(sub, _BOX_CORES[slot], f"{chave} ({n_cid} cidade{'s' if n_cid != 1 else ''})", True)
+            if n_cid == 0:
+                st.caption(f"{chave}: nenhuma cidade sobrou (todas já estão num destaque mais detalhado) ou não há cidade dela nessa base.")
+    fig.update_layout(
+        xaxis=dict(tickmode="array", tickvals=list(range(len(ordem))), ticktext=ordem, range=[-0.6, len(ordem) - 0.4]),
+        yaxis=dict(title="Média do índice (escala de 1 a 5)", range=[0.9, 5.1], dtick=0.5),
+        separators=",.", hovermode="closest", height=520, margin=dict(t=30),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+    )
+    st.plotly_chart(fig, width="stretch")
+    st.caption(
+        f"Cada ponto é uma cidade{ano_txt}: a média do índice entre os entrevistados dela (com a regra de peso da barra lateral). "
+        "A caixa vai do Q1 ao Q3 (a metade das cidades no meio) e a linha é a mediana; cada cidade conta igual, "
+        "não importa quantas entrevistas tem. Os bigodes vão até a cidade mais distante a no máximo 1,5 vez a altura "
+        "da caixa; ponto além disso é cidade fora do padrão. "
+        f"Ponto vazado = menos de {small_n_threshold} entrevistas naquele índice (limiar da barra lateral): fica fora da caixa."
+        + (" No IACOM, quem não teve contato com a comunicação conta como 3." if "IACOM" in media_map else "")
+    )
+
+    # ── tabelas ──
+    st.markdown(f"**Números de cada caixa** (cidades com {small_n_threshold}+ entrevistas no índice)")
+    tab = pd.DataFrame({
+        "Índice": [f"{i} — {meta[i].label}" if i in meta else i for i in resumo.index],
+        "Cidades na caixa": resumo["unidades"].astype(int).values,
+        "Mínimo": resumo.get("minimo"), "Cidade do mínimo": resumo.get("minimo_unidade"),
+        "Q1 (25%)": resumo.get("q1"), "Mediana": resumo.get("mediana"), "Q3 (75%)": resumo.get("q3"),
+        "Máximo": resumo.get("maximo"), "Cidade do máximo": resumo.get("maximo_unidade"),
+        f"Fora da caixa (< {small_n_threshold} entrevistas)": resumo["fora_da_caixa"].astype(int).values,
+    }).reset_index(drop=True)
+    st.dataframe(tab, hide_index=True, width="stretch", placeholder="—",
+                 column_config={c: st.column_config.NumberColumn(format="%.2f") for c in ["Mínimo", "Q1 (25%)", "Mediana", "Q3 (75%)", "Máximo"]})
+
+    larga = pontos.pivot(index="unidade", columns="indice", values="media").reindex(index=cidades, columns=ordem)
+    ns = pontos.pivot(index="unidade", columns="indice", values="n").reindex(index=cidades, columns=ordem)
+    info = atrib.reindex(cidades)[[c for c in ("DIRETORIA", "CONCESSIONARIA") if c in atrib.columns]]
+    info.insert(0, "Destaque", [grupo[c] or "" for c in cidades])
+    cidade_tab = pd.concat([info, larga], axis=1)
+    cidade_tab = cidade_tab.sort_values(by=["Destaque"] + list(info.columns[1:]), key=lambda s: s.map(lambda v: (v == "", str(v).casefold())))
+    cidade_tab.index.name = "Cidade"
+    with st.expander("Ver o valor de cada cidade em cada índice"):
+        pequeno = ns.reindex(cidade_tab.index).lt(small_n_threshold) & ns.reindex(cidade_tab.index).notna()
+
+        def _amarelo(df: pd.DataFrame) -> pd.DataFrame:
+            out = pd.DataFrame("", index=df.index, columns=df.columns)
+            out[ordem] = pequeno[ordem].map(lambda f: "background-color: #fff3cd; color: #000000" if f else "")
+            return out
+
+        st.dataframe(cidade_tab.style.apply(_amarelo, axis=None).format("{:.2f}", subset=ordem, na_rep="—"),
+                     width="stretch", placeholder="—")
+        st.caption(f"Amarelo = menos de {small_n_threshold} entrevistas naquele índice (fora da caixa). '—' = sem resposta.")
+
+    notas = list(notes or []) + [
+        f"Boxplot por cidade{ano_txt}. Cada cidade conta igual na caixa.",
+        f"Cidades com menos de {small_n_threshold} entrevistas num índice ficam fora da caixa daquele índice.",
+    ]
+    longa = pontos.drop(columns="grupo").rename(columns={"unidade": "cidade", "media": "média", "na_caixa": "na caixa"})
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.download_button("Baixar resumo das caixas (Excel)",
+                           data=table_to_excel_bytes(tab.set_index("Índice"), sheet_name="Caixas", notes=notas),
+                           file_name="boxplot_indices_resumo.xlsx", key="download_indices_box_resumo",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    with c2:
+        st.download_button("Baixar cidade × índice (Excel)",
+                           data=table_to_excel_bytes(cidade_tab, sheet_name="Cidades", notes=notas),
+                           file_name="boxplot_indices_cidades.xlsx", key="download_indices_box_cidades",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    with c3:
+        st.download_button("Baixar com n (CSV)", data=longa.to_csv(index=False).encode("utf-8"),
+                           file_name="boxplot_indices_cidades_n.csv", mime="text/csv", key="download_indices_box_csv")
+
+
 def _render_indices_tab(
     data: pd.DataFrame,
     meta: dict,
@@ -1662,10 +1930,11 @@ def _render_indices_tab(
     small_n_threshold: int = 30,
 ) -> None:
     """
-    Ponto de entrada da aba Índices: monta os controles comuns às quatro
+    Ponto de entrada da aba Índices: monta os controles comuns às cinco
     visões (segmento, seletor de visão) e despacha pra
-    `_render_indices_overview`/`_individual`/`_cross`/`_quadrant` conforme
-    escolhido.
+    `_render_indices_overview`/`_individual`/`_cross`/`_quadrant`/`_boxplot`
+    conforme escolhido. O boxplot não usa o "Segmentar por" (o ponto é
+    sempre a cidade).
 
     Peso: desde 26/11 segue a chave da barra lateral, como o resto do app
     (antes era sempre ponderado). Decisão do Ro, pra um índice não ter um
@@ -1702,7 +1971,7 @@ def _render_indices_tab(
             help="Só variáveis de resposta única -- segmentar índice por múltipla resposta não tem definição óbvia (a pessoa contaria em mais de um segmento ao mesmo tempo).",
         )
     with col2:
-        view_mode = st.radio("Visualização", ["Visão geral", "Índice individual", "Duas variáveis", "Quadrante"], horizontal=True)
+        view_mode = st.radio("Visualização", ["Visão geral", "Índice individual", "Duas variáveis", "Quadrante", "Por cidade (boxplot)"], horizontal=True)
 
     weights = get_weights(filtered_data, meta, use_weighting)
     st.caption("⚖️ Médias ponderadas pelo PESO." if use_weighting
@@ -1727,8 +1996,10 @@ def _render_indices_tab(
         _render_indices_individual(filtered_data, meta, options, indicator_names, media_map, segment_key, weights)
     elif view_mode == "Duas variáveis":
         _render_indices_cross(filtered_data, meta, options, indicator_names, media_map, segment_key, weights, small_n_threshold, notes)
-    else:  # Quadrante
+    elif view_mode == "Quadrante":
         _render_indices_quadrant(filtered_data, meta, indicator_names, media_map, segment_key, weights)
+    else:  # Por cidade (boxplot)
+        _render_indices_boxplot(filtered_data, meta, indicator_names, media_map, weights, small_n_threshold, notes)
 
 
 # ══════════════════════════════════════════════════════════════════════

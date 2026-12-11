@@ -358,16 +358,32 @@ fica num campo que abre e fecha, pra quem quiser conferir.
   (stub de múltipla escolha = uma coluna por opção). Dá pra adicionar
   qualquer coluna do banco ou tirar. Ao trocar stub, banner ou filtro, as
   colunas deles entram sozinhas; o que você adicionou ou tirou à mão fica.
-- **Ver as linhas**: até 2.000 na tela; o CSV leva todas.
-- **Resumo das colunas**: nulos, distribuição (contagem bruta) e
-  `describe()` das colunas escolhidas.
+- **Cruzar com** (opcional): vira uma tabela de dupla entrada, cada
+  variável do "Contar por" nas linhas e esta nas colunas (ex.: ANO ×
+  OPERACAO), em entrevistas ou em % da linha. "(vazio)" conta como valor.
+  Até 15 linhas e 12 colunas na tela (as mais frequentes); o Total conta
+  todas.
+- **Quantas linhas mostrar**: começa em 0 (nenhuma linha na tela). Pode ir
+  até a base inteira; acima de 1 milhão de células (linhas × colunas)
+  aparece um aviso de que a tela pode travar. O botão do CSV fica sempre
+  disponível e leva todas as linhas (o arquivo só é montado no clique).
+- **Resumo das colunas**:
+  - **Preenchimento separado por** ANO (ou outra variável): % das
+    entrevistas com resposta em cada coluna escolhida, em cada ano; ou o
+    número de vazios. Vermelho = 0%, amarelo = menos da metade. Com ANO,
+    marca coluna com um ano vazio no meio da série. Foi o que mostrou que o
+    IACOM tem 24% preenchido em 2025 (66% a 92% nos outros anos) e 0% nas
+    PPPs em todos os anos. A conta é `diagnostico.preenchimento_por_ano`.
+  - Nulos, distribuição (contagem bruta) e `describe()`.
 
 ## Diagnóstico do banco (fora do app)
 
 `diagnostico.py` e `regras_diagnostico.py` varrem o banco atrás de
 inconsistência (regras que deveriam dar zero linhas, texto × média,
 preenchimento por ano, colunas idênticas ou partidas entre anos,
-duplicadas na chave). Ficaram **fora do app** desde 27/11: achar erro no
+duplicadas na chave). Ficaram **fora do app** desde 27/11 (a exceção é
+`preenchimento_por_ano`, usada no Resumo das colunas da aba 🔎 Banco desde
+11/12): achar erro no
 banco é trabalho do ETL, e o app é pra analisar. O plano é rodar como
 ferramenta separada (script ou app próprio) -- ainda não existe. As
 funções seguem testadas em `tests/test_diagnostico.py`.
@@ -402,7 +418,7 @@ app.py                  interface Streamlit (só orquestra, não calcula)
 | `indices.py` | Média ponderada, tendência entre ondas e correlação ponderada entre índices (pro quadrante) e o resumo por cidade (boxplot). Separado do motor de cruzamento porque índice não tem categoria pra cruzar, tem um número. |
 | `sql_filter.py` | Filtro SQL da aba 🔎 Banco: confere a condição, roda no DuckDB com as travas de segurança e devolve quais entrevistas passaram; traduz o erro pro português. Não conhece o Streamlit. |
 | `stats_engine.py` | Estatística descritiva ponderada das numéricas (média, erro padrão, IC, quantis, moda...) e os números dos gráficos (distribuição, histograma, box plot). Não conhece o Streamlit; testado em `tests/`. |
-| `diagnostico.py` | Funções do diagnóstico (preenchimento por ano, texto × média, colunas idênticas/complementares, duplicadas na chave, onde está). **Não é chamado pelo app** (ver Diagnóstico do banco). Recebe DataFrame, devolve DataFrame; não conhece o Streamlit; testado em `tests/test_diagnostico.py`. |
+| `diagnostico.py` | Funções do diagnóstico (preenchimento por ano, texto × média, colunas idênticas/complementares, duplicadas na chave, onde está). O app só usa `preenchimento_por_ano` (aba 🔎 Banco); o resto fica fora (ver Diagnóstico do banco). Recebe DataFrame, devolve DataFrame; não conhece o Streamlit; testado em `tests/test_diagnostico.py`. |
 | `regras_diagnostico.py` | Lista das regras de consistência (condições SQL que deveriam dar zero linhas). É aqui que se cria regra nova. |
 | `app.py` | Interface Streamlit -- cinco abas (Cruzamento / Comparar / Índices / Estatística / Banco: filtro e visão). Banco fixo: lê sempre o `.parquet` de caminho relativo ao próprio arquivo, sem upload nem input de caminho na tela. |
 | `tools/convert_to_parquet.py` | Script que roda fora do Streamlit, converte o `.xlsx` bruto pra `.parquet` otimizado. Único jeito de atualizar o banco. |

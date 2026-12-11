@@ -49,6 +49,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import diagnostico as dg
 import stats_engine as se
 
 from crosstab_engine import (
@@ -2687,7 +2688,8 @@ def _render_sql_tab(data: pd.DataFrame, meta: dict, filtered_data: pd.DataFrame,
 
 _COLUNAS_ONDE = ["ANO", "OPERACAO", "CIDADES"]
 _COLUNAS_CONTEXTO = ["ID_UNICO", "ANO", "OPERACAO", "CIDADES"]
-_MAX_LINHAS_TELA = 2000   # na tela; o CSV leva todas
+_CELULAS_AVISO = 1_000_000  # linhas × colunas na tela acima disso: avisa que pode travar
+_TOP_CRUZAR = 12           # colunas na contagem cruzada
 _TOP_ONDE = 15            # valores por tabela de contagem
 _MAX_CONTAR_POR = 6
 _BASE_COLUNAS = "base_colunas"
@@ -2748,17 +2750,106 @@ def _sincronizar_colunas(auto: list[str]) -> None:
     st.session_state[_BASE_AUTO] = list(auto)
 
 
-def _render_contagens(base: pd.DataFrame, por: list[str]) -> None:
-    """ONDE ESTÁ: uma tabelinha de contagem por variável, três por linha."""
-    for i in range(0, len(por), 3):
-        for col, c in zip(st.columns(3), por[i:i + 3]):
-            with col:
-                serie = base[c].astype("string").fillna("(vazio)")
-                cont = serie.value_counts().head(_TOP_ONDE).rename("entrevistas").rename_axis(c)
-                st.dataframe(cont.to_frame(), width="stretch")
-                k = serie.nunique()
-                if k > _TOP_ONDE:
-                    st.caption(f"{_fmt_int(k)} valores diferentes; aqui os {_TOP_ONDE} maiores.")
+def _ordem_ou_top(serie: pd.Series, top: int) -> list[str]:
+    """Poucos valores: na ordem natural (anos em ordem, escala na ordem). Muitos: os `top` mais frequentes."""
+    if serie.nunique() <= top:
+        return sort_categories([str(v) for v in serie.unique()])
+    return list(serie.value_counts().head(top).index)
+
+
+def _render_contagens(base: pd.DataFrame, por: list[str], cruzar: str | None = None, modo: str = "Entrevistas") -> None:
+    """
+    ONDE ESTÁ. Sem `cruzar`: uma tabelinha de contagem por variável, três
+    por linha. Com `cruzar` (pedido do Ro, 11/12): uma tabela de dupla
+    entrada por variável -- ex.: ANO × OPERACAO --, em número de
+    entrevistas ou em % da linha. "(vazio)" conta como valor: é ele que
+    mostra pergunta que não foi feita num ano ou numa operação.
+    """
+    if not cruzar:
+        for i in range(0, len(por), 3):
+            for col, c in zip(st.columns(3), por[i:i + 3]):
+                with col:
+                    serie = base[c].astype("string").fillna("(vazio)")
+                    cont = serie.value_counts().head(_TOP_ONDE).rename("entrevistas").rename_axis(c)
+                    st.dataframe(cont.to_frame(), width="stretch")
+                    k = serie.nunique()
+                    if k > _TOP_ONDE:
+                        st.caption(f"{_fmt_int(k)} valores diferentes; aqui os {_TOP_ONDE} maiores.")
+        return
+
+    coluna = base[cruzar].astype("string").fillna("(vazio)")
+    for c in por:
+        if c == cruzar:
+            continue
+        linha = base[c].astype("string").fillna("(vazio)")
+        tab = pd.crosstab(linha, coluna)
+        total = tab.sum(axis=1)   # antes de cortar: o Total da linha é sempre de todas as colunas
+        tab = tab.reindex(index=_ordem_ou_top(linha, _TOP_ONDE), columns=_ordem_ou_top(coluna, _TOP_CRUZAR))
+        if modo == "% da linha":
+            tab = tab.div(total.reindex(tab.index), axis=0) * 100
+        tab["Total (entrevistas)"] = total.reindex(tab.index)
+        tab.index.name, tab.columns.name = c, None
+        st.markdown(f"**{c} × {cruzar}**")
+        fmt = {col: "{:.0f}%" for col in tab.columns[:-1]} if modo == "% da linha" else {}
+        st.dataframe(tab.style.format(fmt, na_rep="—"), width="stretch")
+        cortes = []
+        if linha.nunique() > _TOP_ONDE:
+            cortes.append(f"{_fmt_int(linha.nunique())} valores de {c}, aqui os {_TOP_ONDE} maiores")
+        if coluna.nunique() > _TOP_CRUZAR:
+            cortes.append(f"{_fmt_int(coluna.nunique())} valores de {cruzar}, aqui os {_TOP_CRUZAR} maiores (o Total conta todos)")
+        if cortes:
+            st.caption("; ".join(cortes) + ".")
+
+
+def _render_preenchimento(base: pd.DataFrame, colunas: list[str], nome_coluna) -> None:
+    """
+    % preenchido de cada coluna escolhida, separado por ANO (ou outra
+    variável) -- pedido do Ro (11/12) pra ver o IACOM, que em 2025 tem 24%
+    preenchido e nos outros anos 66% a 92%, e 0% nas PPPs em todos os
+    anos. A conta é `diagnostico.preenchimento_por_ano` (testada); o
+    diagnóstico em si continua fora do app.
+    """
+    opcoes = list(base.columns)
+    por = st.selectbox(
+        "Preenchimento separado por", options=opcoes, index=opcoes.index("ANO") if "ANO" in opcoes else 0,
+        key="base_preench_por", format_func=nome_coluna,
+        help="% das entrevistas com resposta em cada coluna, em cada ano (ou operação, cidade...). "
+             "Mostra pergunta que não foi feita, ou foi feita pra pouca gente, numa parte do banco.",
+    )
+    alvo = [c for c in colunas if c != por]
+    if not alvo:
+        st.caption("Escolha colunas além da que separa.")
+        return
+    modo = st.radio("Mostrar", ["% preenchido", "Nº de vazios"], horizontal=True, key="base_preench_modo")
+    pct = dg.preenchimento_por_ano(base[alvo + [por]], coluna_ano=por).loc[alvo]
+    grupos = [g for g in pct.columns if g not in ("anos_vazios_no_meio", "anos_vazios", "sinal")]
+    grupos = sort_categories(grupos) if len(grupos) <= 50 else grupos
+    if modo == "% preenchido":
+        tab = pct[grupos]
+    else:
+        tam = base[por].astype("string").fillna("(sem ano)").value_counts()
+        tab = pd.DataFrame({g: ((100 - pct[g]) / 100 * tam.get(g, 0)).round().astype(int) for g in grupos}, index=pct.index)
+    if por == "ANO":
+        # buraco no meio da série só faz sentido em coisa ordenada no tempo
+        tab = tab.assign(Sinal=pct["sinal"])
+    tab.index = [nome_coluna(c) for c in tab.index]
+
+    def _cor(v):
+        if not isinstance(v, (int, float)) or pd.isna(v) or modo != "% preenchido":
+            return ""
+        if v == 0:
+            return "background-color: #f7c1c1; color: #000000"
+        if v < 50:
+            return "background-color: #fde8b0; color: #000000"
+        return ""
+
+    fmt = {g: "{:.0f}%" for g in grupos} if modo == "% preenchido" else {g: "{:,.0f}" for g in grupos}
+    st.dataframe(tab.style.map(_cor, subset=grupos).format(fmt, na_rep="—"), width="stretch")
+    st.caption(
+        "Vermelho = 0% (ninguém respondeu nesse grupo); amarelo = menos da metade respondeu. "
+        "Vazio pode ser pergunta não feita (filtro do questionário) ou pessoa que pulou: o banco não separa os dois."
+        + (" 'Sinal' marca coluna com um ano vazio no meio da série." if por == "ANO" else "")
+    )
 
 
 def _render_base_atual(data: pd.DataFrame, meta: dict, filtered_data: pd.DataFrame, active_filters: dict,
@@ -2799,7 +2890,18 @@ def _render_base_atual(data: pd.DataFrame, meta: dict, filtered_data: pd.DataFra
         default=[c for c in _COLUNAS_ONDE if c in data.columns], max_selections=_MAX_CONTAR_POR,
         help="Onde estão as entrevistas: tudo num ano só, numa cidade ou numa operação já aponta a causa.",
     )
-    _render_contagens(base, por)
+    c1, c2 = st.columns([2, 1])
+    with c1:
+        cruzar = st.selectbox(
+            "Cruzar com (opcional)", options=[None] + list(data.columns), key="base_cruzar",
+            format_func=lambda c: "— não cruzar —" if c is None else _nome(c),
+            help="Vira uma tabela de dupla entrada: cada variável do 'Contar por' nas linhas, esta nas colunas. "
+                 "Ex.: ANO × OPERACAO.",
+        )
+    with c2:
+        modo = st.radio("Mostrar", ["Entrevistas", "% da linha"], horizontal=True, key="base_cruzar_modo",
+                        disabled=cruzar is None)
+    _render_contagens(base, por, cruzar, modo)
 
     _sincronizar_colunas(_colunas_automaticas(data, meta, active_filters, stub_key, banner_keys))
     colunas = st.multiselect(
@@ -2811,14 +2913,32 @@ def _render_base_atual(data: pd.DataFrame, meta: dict, filtered_data: pd.DataFra
         st.caption("Escolha ao menos uma coluna pra ver as linhas ou o resumo.")
         return
 
-    if st.toggle("Ver as linhas", key="base_ver_linhas"):
-        linhas = base[colunas]
-        st.dataframe(linhas.head(_MAX_LINHAS_TELA), hide_index=True, width="stretch", placeholder="—")
-        if n > _MAX_LINHAS_TELA:
-            st.caption(f"Mostrando {_fmt_int(_MAX_LINHAS_TELA)}; o CSV leva as {_fmt_int(n)}.")
-        st.download_button("Baixar essas linhas (CSV)", linhas.to_csv(index=False).encode("utf-8"),
-                           file_name="base_atual.csv", mime="text/csv", key="base_csv")
-    if st.toggle("Resumo das colunas (nulos, distribuição, describe)", key="base_resumo"):
+    # Linhas: nada na tela até a pessoa pedir (Ro, 11/12). Sem teto -- o
+    # caso é raro e quase sempre com a base já filtrada --, mas com aviso,
+    # porque o que trava o navegador é linhas × colunas.
+    c1, c2 = st.columns([1, 2], vertical_alignment="bottom")
+    with c1:
+        k = st.number_input("Quantas linhas mostrar", min_value=0, max_value=len(data), value=0, step=1000,
+                            key="base_n_linhas", help="0 = nenhuma. Pode ir até a base inteira.")
+    with c2:
+        st.download_button(
+            f"Baixar as {_fmt_int(n)} linhas (CSV)",
+            data=lambda: base[colunas].to_csv(index=False).encode("utf-8"),   # só monta o CSV no clique
+            file_name="base_atual.csv", mime="text/csv", key="base_csv", on_click="ignore",
+        )
+    k = min(int(k), n)
+    if k > 0:
+        if k * len(colunas) > _CELULAS_AVISO:
+            st.warning(
+                f"{_fmt_int(k)} linhas × {len(colunas)} colunas = {_fmt_int(k * len(colunas))} células: a tela pode "
+                "ficar lenta ou travar. O CSV leva tudo sem pesar a tela."
+            )
+        st.dataframe(base[colunas].head(k), hide_index=True, width="stretch", placeholder="—")
+        if k < n:
+            st.caption(f"Mostrando {_fmt_int(k)} de {_fmt_int(n)}.")
+
+    if st.toggle("Resumo das colunas (preenchimento, nulos, distribuição, describe)", key="base_resumo"):
+        _render_preenchimento(base, colunas, _nome)
         _render_resumo_colunas(base, meta, colunas)
 
 
